@@ -1,0 +1,26 @@
+.vs
+.vscode
+.idea
+*.iml
+# Ignore Python bytecode files
+__pycache__/
+*.pyc
+*.pyo
+# Ignore Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+# Ignore Docker-related files
+docker-compose.override.yml
+# Ignore environment variable files
+.env
+# Ignore log files
+*.log
+# Ignore data files
+data/
+# Ignore temporary files
+tmp/
+# Ignore IDE-specific files
+*.sublime-project
+*.sublime-workspace
+# Ignore OS-specific files
+.DS_Store
+Thumbs.db

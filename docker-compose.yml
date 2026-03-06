@@ -14,6 +14,13 @@ services:
       - "${POSTGRES_PORT}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - de_network
 
   #--------------------------------------------------
   # MinIO
@@ -30,41 +37,73 @@ services:
       - "${MINIO_CONSOLE_PORT}:9001"
     volumes:
       - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - de_network
 
   #--------------------------------------------------
   # Redis
   #--------------------------------------------------
   redis:
-    image: redis:latest
+    image: redis:7-alpine
     container_name: de_redis
     ports:
       - "${REDIS_PORT}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - de_network
 
   #--------------------------------------------------
-  # Kafka with KRaft mode (no Zookeeper)
+  # Kafka - KRaft mode (no Zookeeper)
+  # FIX: Dual listeners so both host AND other containers
+  # can reach Kafka. PLAINTEXT = host access via localhost.
+  # PLAINTEXT_INTERNAL = container-to-container via 'de_kafka'.
+  # FIX: Volume path moved out of /tmp (gets wiped on restart).
   #--------------------------------------------------
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:3.7.0
     container_name: de_kafka
     ports:
       - "${KAFKA_BROKER_PORT}:9092"
-      - "${KAFKA_CONTROLLER_PORT}:9093"
     environment:
       KAFKA_NODE_ID: ${KAFKA_NODE_ID}
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:${KAFKA_BROKER_PORT}
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:${KAFKA_BROKER_PORT},PLAINTEXT_INTERNAL://de_kafka:29092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-      KAFKA_CONTROLLER_QUORUM_VOTERS: ${KAFKA_NODE_ID}@kafka:9093
-      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
+      KAFKA_CONTROLLER_QUORUM_VOTERS: ${KAFKA_NODE_ID}@de_kafka:9093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
     volumes:
-      - kafka_data:/tmp/kraft-combined-logs
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - de_network
 
   #--------------------------------------------------
-  # Spark - for processing and analytics
+  # Spark
+  # NOTE: Runs on port SPARK_UI_PORT (default 8081).
+  # Keep this different from AIRFLOW_UI_PORT.
   #--------------------------------------------------
   spark:
     image: bitnami/spark:3.5
@@ -73,39 +112,112 @@ services:
       - SPARK_MODE=master
     ports:
       - "${SPARK_UI_PORT}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks:
+      - de_network
 
   #--------------------------------------------------
   # Airflow
+  # FIX: Uses 'standalone' command which runs db migrate,
+  # creates admin user, and starts webserver + scheduler
+  # in a single container — correct for local dev.
+  # FIX: Maps to AIRFLOW_UI_PORT (default 8082) to avoid
+  # collision with Spark on 8081.
   #--------------------------------------------------
   airflow:
     image: apache/airflow:2.8.1
     container_name: de_airflow
     restart: always
+    command: standalone
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@de_postgres/${POSTGRES_DB}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
     ports:
       - "${AIRFLOW_UI_PORT}:8080"
+    volumes:
+      - airflow_dags:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - de_network
 
   #--------------------------------------------------
   # Jupyter
   #--------------------------------------------------
   jupyter:
-    image: jupyter/pyspark-notebook
+    image: quay.io/jupyter/pyspark-notebook:latest
     container_name: de_jupyter
     ports:
       - "${JUPYTER_PORT}:8888"
+    environment:
+      - JUPYTER_ENABLE_LAB=yes
+      - JUPYTER_TOKEN=${JUPYTER_TOKEN:-delab}
+    volumes:
+      - jupyter_data:/home/jovyan/work
+    networks:
+      - de_network
 
   #--------------------------------------------------
   # Metabase
   #--------------------------------------------------
   metabase:
-    image: metabase/metabase
+    image: metabase/metabase:latest
     container_name: de_metabase
     ports:
       - "${METABASE_PORT}:3000"
+    volumes:
+      - metabase_data:/metabase-data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks:
+      - de_network
+
+  #--------------------------------------------------
+  # OpenTelemetry Collector
+  # Collects host metrics, Docker stats, container logs,
+  # and OTLP traces from Python pipelines.
+  # Forwards everything to SigNoz via host.docker.internal.
+  #--------------------------------------------------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    container_name: de_otel_collector
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC — Python pipelines send traces here
+      - "4318:4318"   # OTLP HTTP
+      - "8888:8888"   # Collector self-metrics
+    depends_on:
+      - kafka
+      - postgres
+    networks:
+      - de_network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
 #--------------------------------------------------
 # Volumes
@@ -113,4 +225,16 @@ services:
 volumes:
   postgres_data:
   minio_data:
+  redis_data:
   kafka_data:
+  airflow_dags:
+  airflow_logs:
+  jupyter_data:
+  metabase_data:
+
+#--------------------------------------------------
+# Network
+#--------------------------------------------------
+networks:
+  de_network:
+    driver: bridge

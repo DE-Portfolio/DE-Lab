@@ -1,3 +1,5 @@
+file_format: "0.1"
+
 receivers:
   # Receive OTLP traces/metrics from instrumented Python pipelines
   otlp:
